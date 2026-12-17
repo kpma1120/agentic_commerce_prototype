@@ -1,0 +1,7 @@
+{
+    "commerce_server": {
+        "command": "python",
+        "args": ["server.py"],
+        "transport": "stdio"
+    }
+}

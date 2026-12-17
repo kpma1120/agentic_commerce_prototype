@@ -1,0 +1,7 @@
+langchain
+fastmcp
+langchain-ollama
+langchain-mcp-adapters
+mcp<2.0.0
+pandas
+streamlit

@@ -1,0 +1,7 @@
+permissions:
+  allow_hold: false
+  allow_payment: false
+  allow_search: false
+settings:
+  hold_minutes: 10
+  top_k: 3
