@@ -102,7 +102,7 @@ if stage == "CONFIRM_SEARCH":
     params = gs["booking_params"]
     districts = get_available_districts()
     cuisines = ["不限", "粵菜", "日本菜", "西餐"]
-    times = ["12:00", "12:30", "13:00", "18:00", "18:30", "19:00", "19:30", "20:00", "20:30", "21:00"]
+    times = [f"{h:02d}:{m:02d}" for h in range(11, 23) for m in (0, 15)] + ["23:00"]
 
     with st.container(border=True):
         st.markdown("#### 📋 確認用餐要求")

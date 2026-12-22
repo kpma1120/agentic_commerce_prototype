@@ -1,5 +1,6 @@
 import os
 import json
+from datetime import datetime, timedelta
 from typing import Literal, Dict, Any, List
 from typing_extensions import TypedDict
 from pydantic import BaseModel, Field
@@ -24,18 +25,36 @@ mcp_client = MultiServerMCPClient(mcp_json)
 class SearchIntent(BaseModel):
     intent_type: Literal["OUT_OF_SCOPE", "SEARCH", "CANCEL"] = Field(
         description=(
-            "用戶意圖分類：\n"
-            "- OUT_OF_SCOPE: 與餐廳搜尋或訂位完全無關（如問天氣、股票、閒聊）。\n"
-            "- SEARCH: 提出用餐需求或搜尋餐廳。\n"
-            "- CANCEL: 明確要求取消訂餐。"
+            "用戶意圖分類（請嚴格區分）：\n"
+            "- OUT_OF_SCOPE: 與餐廳搜尋或訂位完全無關的話題（如問天氣、股票、閒聊）。\n"
+            "- SEARCH: 提出用餐需求、搜尋餐廳，或「改訂」其他時間/地區/人數/菜色（例如：「幫我訂明晚7點...」、「幫我改訂銅鑼灣2位...」）。\n"
+            "- CANCEL: 用戶明確表示徹底放棄或取消整個訂位流程，不再繼續（例如：「取消訂餐」、「不訂了」、「算了」）。注意：「改訂」屬於 SEARCH，絕對不是 CANCEL！"
         )
     )
-    date: str = Field(default="", description="用餐日期 YYYY-MM-DD（未提及留空）")
-    time: str = Field(default="", description="用餐時間 HH:MM 24小時制（未提及留空）")
-    guests: int = Field(default=0, description="用餐人數整數（未提及填 0）")
-    max_budget: int = Field(default=0, description="每位最高預算港幣整數（未提及填 0）")
-    district: str = Field(default="", description="香港地區（如尖沙咀、中環、銅鑼灣，未提及留空）")
-    cuisine: str = Field(default="", description="菜色類別（如粵菜、日本菜、西餐，未提及留空）")
+    date: str = Field(
+        default="",
+        description="用餐日期，必須換算成 YYYY-MM-DD 格式（例如看到「今晚」填今天日期，看到「明晚/明天」填明天日期）。未提及則留空。"
+    )
+    time: str = Field(
+        default="",
+        description="用餐時間，必須換算成 HH:MM 24小時制（例如「晚上7點」或「7點」填 '19:00'，「8點半」填 '20:30'，「中午12點」填 '12:00'）。未提及則留空。"
+    )
+    guests: int = Field(
+        default=0,
+        description="用餐人數整數（例如「3位」填 3，「兩個人」填 2，「4人」填 4）。若用戶未提及人數則填 0。"
+    )
+    max_budget: int = Field(
+        default=0,
+        description="每位最高預算港幣整數（例如「200元內」填 200，「人均150」填 150）。未提及則填 0。"
+    )
+    district: str = Field(
+        default="",
+        description="香港地區名稱（例如 '尖沙咀'、'中環'、'銅鑼灣'）。未提及則留空。"
+    )
+    cuisine: str = Field(
+        default="",
+        description="菜色類別（例如 '粵菜'、'日本菜'、'西餐'）。未提及則留空。"
+    )
 
 # --- 2. 狀態定義 ---
 class BookingState(TypedDict):
@@ -49,13 +68,11 @@ class BookingState(TypedDict):
     booking_params: Dict[str, Any]
     matched_restaurants: List[Dict[str, Any]]
 
-# 只獲取需要的 MCP 工具
 async def call_tool(tool_name: str, args: Dict[str, Any]) -> Any:
     all_tools = await mcp_client.get_tools()
     allowed = {t.name: t for t in all_tools if t.name in ["search_restaurants", "cancel_booking"]}
     raw = await allowed[tool_name].ainvoke(args)
     
-    # 兼容新版 langchain-mcp-adapters 回傳的 list[dict] 結構
     if isinstance(raw, list) and len(raw) > 0:
         first_item = raw[0]
         if isinstance(first_item, dict) and "text" in first_item:
@@ -63,13 +80,17 @@ async def call_tool(tool_name: str, args: Dict[str, Any]) -> Any:
             
     return json.loads(raw) if isinstance(raw, str) else raw
 
-
 # --- 3. 路由與處理節點 ---
 async def router_node(state: BookingState) -> Dict[str, Any]:
     ui_action = state.get("ui_action", "")
     allow_search = state.get("allow_search", False)
+    
+    now = datetime.now()
+    today_str = now.strftime("%Y-%m-%d")
+    tomorrow_str = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    
     params = state.get("booking_params") or {
-        "date": "", "time": "", "guests": 2, "max_budget": 1000, "district": "不限", "cuisine": "不限"
+        "date": tomorrow_str, "time": "19:00", "guests": 2, "max_budget": 1000, "district": "不限", "cuisine": "不限"
     }
 
     # 按鈕觸發分支
@@ -89,8 +110,22 @@ async def router_node(state: BookingState) -> Dict[str, Any]:
     )
     structured_llm = llm.with_structured_output(SearchIntent)
 
+    system_prompt = f"""你是中銀智能餐飲助手的意圖分析與參數提取引擎。
+【重要時間參考】
+- 今天日期是：{today_str}（若用戶說「今晚」、「今天」，date 請填 {today_str}）
+- 明天日期是：{tomorrow_str}（若用戶說「明晚」、「明天」，date 請填 {tomorrow_str}）
+
+【提取規則】
+1. 區分意圖：
+   - 任何「搜尋餐廳」、「訂位」或「改訂其他條件」（如「幫我改訂銅鑼灣2位...」）全部歸類為 `SEARCH`。
+   - 只有明確表示「取消訂餐、不訂了」才歸類為 `CANCEL`。
+   - 與餐飲無關的話題歸類為 `OUT_OF_SCOPE`。
+2. 參數提取要精準：
+   - 人數（guests）：看到「3位」必須提取為數字 `3`，看到「2位」提取為 `2`，沒提到才填 `0`。
+   - 時間（time）：看到「晚上7點」或「7點」提取為 `'19:00'`，「晚上8點」提取為 `'20:00'`。"""
+
     prompt = ChatPromptTemplate.from_messages([
-        ("system", "你是中銀智能餐飲助手的意圖分析引擎。請判斷用戶是否想搜尋/預訂餐廳（SEARCH）、取消訂餐（CANCEL）或提出無關話題（OUT_OF_SCOPE），並盡量提取用餐參數。"),
+        ("system", system_prompt),
         ("user", "{query}")
     ])
     decision: SearchIntent = await (prompt | structured_llm).ainvoke({"query": user_query})
@@ -105,20 +140,21 @@ async def router_node(state: BookingState) -> Dict[str, Any]:
         return {"ui_action": "EXEC_CANCEL"}
 
     if decision.intent_type == "SEARCH":
+        # 針對全新或改訂搜尋，未提及的條件一律套用乾淨預設值（地區/菜色=不限，預算=1000，日期=明天，時間=19:00，人數=2）
         merged = {
-            "date": decision.date or params.get("date", ""),
-            "time": decision.time or params.get("time", ""),
-            "guests": decision.guests if decision.guests > 0 else params.get("guests", 2),
-            "max_budget": decision.max_budget if decision.max_budget > 0 else params.get("max_budget", 1000),
-            "district": decision.district or params.get("district", "不限"),
-            "cuisine": decision.cuisine or params.get("cuisine", "不限")
+            "date": decision.date if decision.date else tomorrow_str,
+            "time": decision.time if decision.time else "19:00",
+            "guests": decision.guests if decision.guests > 0 else 2,
+            "max_budget": decision.max_budget if decision.max_budget > 0 else 1000,
+            "district": decision.district if decision.district else "不限",
+            "cuisine": decision.cuisine if decision.cuisine else "不限"
         }
         if allow_search:
             return {"booking_params": merged, "ui_action": "EXEC_SEARCH"}
         return {
             "booking_params": merged,
             "current_stage": "CONFIRM_SEARCH",
-            "reply_message": "已識別您的用餐需求。根據權限設定（`allow_search: false`），請在下方卡片確認或修改搜尋參數：",
+            "reply_message": "已識別您的用餐需求。請在確認或修改您的搜尋條件：",
             "ui_action": "DONE"
         }
 
